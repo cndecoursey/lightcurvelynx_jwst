@@ -139,10 +139,16 @@ assert cmp_pred["d_time_days"].abs().max() < 0.1
 #    without one fall back to the Gaussian approximation, with a warning.
 sw_rows = plan_filled[plan_filled["channel"] == "SW"].reset_index(drop=True)
 NIRCamObsTable = js._obs_table_class()
-with warnings.catch_warnings(record=True) as caught:
-    warnings.simplefilter("always")
-    ot = NIRCamObsTable(sw_rows, channel="SW", psf_nea_pix={"F150W": 13.5},
-                        detector_footprint=js.nircam_footprint(sw_rows))
+# Ignore config/nircam_psf_nea.yaml here, so that this check does not depend on whether
+# (and for which filters) the STPSF table has been generated.
+stpsf_table, js.NIRCAM_PSF_NEA_PIX = js.NIRCAM_PSF_NEA_PIX, {}
+try:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ot = NIRCamObsTable(sw_rows, channel="SW", psf_nea_pix={"F150W": 13.5},
+                            detector_footprint=js.nircam_footprint(sw_rows))
+finally:
+    js.NIRCAM_PSF_NEA_PIX = stpsf_table
 fp = ot._table.groupby("filter")["psf_footprint"].first()
 assert np.isclose(fp["F150W"], 13.5)
 pix = np.sqrt(sw_rows["pixar_sr"].iloc[0]) * 206264.806
