@@ -236,9 +236,20 @@ def unit_mean(coords):
     """Mean direction of sky coordinates (normalized mean of their unit vectors).
 
     Unlike averaging RA and Dec, this is correct across RA = 0/360 deg and near the poles.
+    Ex: Imagine two coordinates at RA 359deg and RA 1deg, both at declination 0deg. A 
+    direct arithmetic average of RA would be 180deg, on the opposite side of the sky. In
+    contrast, their 3D vectors point almost in the same direction. Averaging those vectors
+    and converting back to spherical coordinates gives a direction near RA 0deg, which is
+    the intended midpoint.
     """
+    # Convert the coordinates to Cartesian (xyz) components. Arrange the components into 
+    # three rows, and then average each component across the input coordinates
     xyz = coords.cartesian.xyz.value.reshape(3, -1).mean(axis=1)
+    # Create a coordinate from the averaged Cartesian components and convert it to
+    # spherical form: longitude (RA), latitude (Dec), and distance (unused)
     sph = SkyCoord(x=xyz[0], y=xyz[1], z=xyz[2], representation_type="cartesian").spherical
+    # Return a new SkyCoord built from the spherical longitude and latitude. This is the 
+    # mean sky direction
     return SkyCoord(sph.lon, sph.lat)
 
 
@@ -249,17 +260,41 @@ def polygon_center_rotation(ra, dec):
     footprint's y-axis; for a square detector it is defined modulo 90 degrees.
     Returns (center_ra, center_dec, rotation_deg, side_deg).
     """
+    # Create an Astropy SkyCoord object containing the polygon vertices
     corners = SkyCoord(np.asarray(ra) * u.deg, np.asarray(dec) * u.deg)
+    # Calculate the polygon's center using the helper unit_mean
+    # unit_mean averages the corners as 3D unit vectors, then converts the result
+    # back to a sky coordinate
     center = unit_mean(corners)
+    # Calculate the midpoint direction of the first two vertices
+    # For the expected vertex ordering of the detector polygon, the first two vertices
+    # form one edge. The resulting mid point lies approximately halfway along that edge
     mid = unit_mean(corners[0:2])
+    # Calculate the orientation angle
+    # Get the position angle from the polygon center toward the midpoint of the first 
+    # edge, express that angle in degrees, then wrap it into the range [0,90) because 
+    # a square detector's orientatino repeats every 90 degrees
     rotation = center.position_angle(mid).deg % 90.0
+    # Calculate the average distance between each vertex and the next one
+    # np.roll(corners,-1) shifts the vertex sequence by one position, so each corner 
+    # is paired with its next neighbor. The roll wraps the last vertex around to the 
+    # first, thereby including the closing edge of the polygon. Calculate the angular
+    # distance for each pair on the sky, express in degrees, then take average
     side = corners.separation(np.roll(corners, -1)).deg.mean()
     return center.ra.deg, center.dec.deg, rotation, float(side)
 
 
 def parse_s_region(s_region):
     """(ra, dec) vertex arrays of an S_REGION 'POLYGON [ICRS] ...' string, in degrees."""
+    # Split the input string into tokens. Keep only tokens beginning with a sign or digit.
+    # Convert those tokens to floats, and store them in numbers
     numbers = [float(tok) for tok in str(s_region).split() if re.match(r"^[-+]?\d", tok)]
+    # Check that the parsed numbers form a valid polygon
+    # Requires at least three coordinate pairs and an even number of values
     if len(numbers) < 6 or len(numbers) % 2:
+        # Raise an error with the original S_REGION value when there are too few coordinates
+        # or an unmatched RA/Dec value
         raise ValueError(f"Cannot parse S_REGION: {s_region!r}")
+    # Separate the alternating numbers into two arrays
+    # Returns (ra_array, dec_array)
     return np.array(numbers[0::2]), np.array(numbers[1::2])
