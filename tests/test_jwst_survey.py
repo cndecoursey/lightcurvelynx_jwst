@@ -31,7 +31,7 @@ assert abs(js._range_midpoint([(241.5, 248.8)]) - 245.15) < 1e-9
 assert 353.0 < js._range_midpoint([(0.0, 0.810222), (346.832, 359.9999)]) < 354.0
 
 # 1. Plan: epoch 1 of year 1 = APT observations 1 and 2, at a fixed V3PA for reproducibility.
-plan = js.exposures_from_apt(APTX, observations=[1, 2], epoch="Y1E1", v3pa=241.0)
+plan = js.exposures_from_apt(APTX, observations=[1, 2], epoch="8060_epoch1", v3pa=241.0)
 assert len(plan) == 2 * 3 * 3 * 10, len(plan)
 assert set(plan["filter"]) == {"F115W", "F150W", "F200W", "F277W", "F356W", "F444W"}
 assert np.allclose(plan["v3pa"], 241.0, atol=1e-6)
@@ -68,7 +68,7 @@ for o in (1, 2):
             "tgroup": r["tgroup"], "photmjsr": {"SW": 2.5, "LW": 0.45}[r["channel"]] * 1.02,  # SYNTHETIC
             "pixar_sr": r["pixar_sr"], "sky_mjysr": {"SW": 0.10, "LW": 0.30}[r["channel"]],  # SYNTHETIC
         })
-executed = js._finalize_data_rows(pd.DataFrame(exec_rows), epoch="Y1E1")
+executed = js._finalize_data_rows(pd.DataFrame(exec_rows), epoch="8060_epoch1")
 cmp = js.compare_exposure_tables(plan, executed)
 print("\nPlan vs executed (per filter, detector):")
 print(cmp[["filter", "detector", "n_plan", "n_exec", "offset_arcsec", "d_rotation_deg", "d_time_days"]].head(6).round(3))
@@ -109,11 +109,11 @@ for s in surveys:
           js.five_sigma_depth(s)[1].round(2))
 # 5. Real data: the APT plan at the observed start time and roll reproduces the JETS
 #    epoch-1 detector positions and times from the cal-file headers.
-raw = pd.read_csv(Path(__file__).resolve().parent / "data" / "jets_Y1E1_cal_header_summary.csv")
+raw = pd.read_csv(Path(__file__).resolve().parent / "data" / "jw080600_epoch1_cal_header_summary.csv")
 observed = js._finalize_data_rows(raw.rename(columns={"expmid": "time", "filter": "filter_kw", "pupil": "pupil_kw",
-                                                      "observtn": "observation"}), epoch="Y1E1")
+                                                      "observtn": "observation"}), epoch="8060_epoch1")
 start, v3pa_obs = js.observed_start_and_v3pa(observed)
-plan_obs = js.exposures_from_apt(APTX, observations=[1, 2], epoch="Y1E1", start_mjd=start, v3pa=v3pa_obs)
+plan_obs = js.exposures_from_apt(APTX, observations=[1, 2], epoch="8060_epoch1", start_mjd=start, v3pa=v3pa_obs)
 cmp_obs = js.compare_exposure_tables(plan_obs, observed)
 print(f"\nAPT vs JETS epoch 1: V3PA {v3pa_obs:.3f} deg; detector offsets median "
       f"{cmp_obs.offset_arcsec.median():.3f}\", max {cmp_obs.offset_arcsec.max():.3f}\"; "
@@ -127,7 +127,7 @@ assert cmp_obs["d_time_days"].abs().max() * 1440 < 2.0
 #    (295-305 deg -> 300 deg) and scheduling window must reproduce epoch 1 approximately.
 apt_info = js.read_apt(APTX)
 assert apt_info.attrs["proposal_id"] == "08060", apt_info.attrs["proposal_id"]
-plan_pred = js.exposures_from_apt(APTX, observations=[1, 2], epoch="Y1E1")
+plan_pred = js.exposures_from_apt(APTX, observations=[1, 2], epoch="8060_epoch1")
 assert np.allclose(plan_pred["v3pa"], 300.0)
 cmp_pred = js.compare_exposure_tables(plan_pred, observed)
 print(f"APT-only prediction vs JETS epoch 1: offsets max {cmp_pred.offset_arcsec.max():.2f}\", "

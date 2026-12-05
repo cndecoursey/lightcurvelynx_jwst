@@ -42,9 +42,9 @@ python scripts/compute_psf_nea.py                                 # PSF noise ar
 
 ```python
 import jwst_survey as js
-ex   = js.exposures_from_cal(js.cal_file_paths("jw080600_epoch1_v1.0e_cal"), epoch="Y1E1")
+ex   = js.exposures_from_cal(js.cal_file_paths("jw080600_epoch1_v1.0e_cal"), epoch="8060_epoch1")
 start, v3pa = js.observed_start_and_v3pa(ex)       # or omit to use the APT scheduling windows
-plan = js.exposures_from_apt(js.APT_DIR / "8060.aptx", observations=[1, 2], epoch="Y1E1",
+plan = js.exposures_from_apt(js.APT_DIR / "8060.aptx", observations=[1, 2], epoch="8060_epoch1",
                              start_mjd=start, v3pa=v3pa)
 plan = js.apply_reference(plan, js.reference_lookup(ex))
 ```

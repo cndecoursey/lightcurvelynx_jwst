@@ -20,12 +20,12 @@ if len(sys.argv) > 1:
 else:
     summary = js.OUTPUT_DIR / "jw080600_epoch1_v1.0e_cal" / "cal_header_summary.csv"
     if not summary.exists():
-        summary = js.REPO_ROOT / "tests" / "data" / "jets_Y1E1_cal_header_summary.csv"
+        summary = js.REPO_ROOT / "tests" / "data" / "jw080600_epoch1_cal_header_summary.csv"
 print(f"Using {summary}\n")
 raw = pd.read_csv(summary)
 df = raw.rename(columns={"expmid": "time", "filter": "filter_kw", "pupil": "pupil_kw", "targprop": "target",
                          "observtn": "observation"})
-ex = js._finalize_data_rows(df, epoch="Y1E1")
+ex = js._finalize_data_rows(df, epoch="8060_epoch1")
 ex["gain"] = ex["channel"].map({c: v["gain"] for c, v in js.NIRCAM_CHANNEL_DEFAULTS.items()})
 T = (ex["ngroups"] - 1) * ex["tgroup"]
 
@@ -79,7 +79,7 @@ pbs = PassbandGroup(given_passbands=[tophat("F115W", 10130, 12820), tophat("F150
 lookup = js.reference_lookup(ex)
 lookup.to_csv(js.output_path("jets_epoch1", "reference_lookup.csv"), index=False)
 start, v3pa_obs = js.observed_start_and_v3pa(ex)
-plan = js.exposures_from_apt(js.APT_DIR / "8060.aptx", observations=[1, 2], epoch="Y1E1",
+plan = js.exposures_from_apt(js.APT_DIR / "8060.aptx", observations=[1, 2], epoch="8060_epoch1",
                              start_mjd=start, v3pa=v3pa_obs)
 cmp_pos = js.compare_exposure_tables(plan, ex)
 print("\n5. APT plan (8060.aptx, observed start and V3PA %.3f deg) vs cal files:" % v3pa_obs)
@@ -101,6 +101,6 @@ nea_source = (f"STPSF NEA for {sorted(js.NIRCAM_PSF_NEA_PIX)}, Gaussian otherwis
               else "Gaussian NEA; run scripts/compute_psf_nea.py for STPSF values")
 print(f"\n6b. Predicted 5-sigma point-source depth ({nea_source}; no err_scale):")
 print(dep.pivot(index="filter", columns="source", values=["m5_single", "m5_3dither"]).round(2).to_string())
-ex.to_csv(js.output_path("jets_epoch1", "exec_jets_Y1E1_cal.csv"), index=False)
-plan_f.to_csv(js.output_path("jets_epoch1", "plan_8060_Y1E1.csv"), index=False)
-dep.to_csv(js.output_path("jets_epoch1", "depths_Y1E1.csv"), index=False)
+ex.to_csv(js.output_path("jets_epoch1", "jw080600_epoch1_cal.csv"), index=False)
+plan_f.to_csv(js.output_path("jets_epoch1", "plan_8060_epoch1.csv"), index=False)
+dep.to_csv(js.output_path("jets_epoch1", "depths_8060_epoch1.csv"), index=False)

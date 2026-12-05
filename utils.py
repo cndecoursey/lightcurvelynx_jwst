@@ -80,7 +80,7 @@ def cal_file_paths(subdir, pattern="*_cal*.fits"):
     Examples
     --------
     >>> paths = cal_file_paths("jw080600_epoch1_v1.0e_cal")
-    >>> exposures = exposures_from_cal(paths, epoch="Y1E1")
+    >>> exposures = exposures_from_cal(paths, epoch="8060_epoch1")
     """
     folder = Path(subdir).expanduser()
     if not folder.is_absolute():
@@ -105,7 +105,7 @@ def output_path(*parts):
     ----------
     *parts : str or pathlib.Path
         Successive path components below ``OUTPUT_DIR``; the last one is the file
-        name (e.g. ``"jets_epoch1", "depths_Y1E1.csv"``).
+        name (e.g. ``"jets_epoch1", "depths_8060_epoch1.csv"``).
 
     Returns
     -------
@@ -115,8 +115,8 @@ def output_path(*parts):
 
     Examples
     --------
-    >>> depths.to_csv(output_path("jets_epoch1", "depths_Y1E1.csv"), index=False)
-    # writes <repo>/outputs/jets_epoch1/depths_Y1E1.csv, creating jets_epoch1/ if needed
+    >>> depths.to_csv(output_path("jets_epoch1", "depths_8060_epoch1.csv"), index=False)
+    # writes <repo>/outputs/jets_epoch1/depths_8060_epoch1.csv, creating jets_epoch1/ if needed
     """
     path = OUTPUT_DIR.joinpath(*parts)
     path.parent.mkdir(parents=True, exist_ok=True)
