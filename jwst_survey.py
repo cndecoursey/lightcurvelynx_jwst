@@ -50,7 +50,6 @@ import re
 import warnings
 import xml.etree.ElementTree as ET
 import zipfile
-from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
@@ -60,7 +59,6 @@ import astropy.units as u
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.stats import sigma_clipped_stats
-from astropy.time import Time
 
 # Repository paths, NIRCam constants (from config/nircam.yaml), and helpers live in utils.py.
 # They are imported here so that they are also available as jwst_survey.<name>.
@@ -84,7 +82,7 @@ __all__ = [
     "parse_s_region", "polygon_center_rotation", "unit_mean",
     # defined here
     "nircam_detector_polygons", "siaf_pixel_area_sr",
-    "read_apt", "exposures_from_apt", "exposures_from_mast", "read_cal_header", "exposures_from_cal",
+    "read_apt", "read_pointing_file", "exposures_from_apt", "exposures_from_mast", "read_cal_header", "exposures_from_cal",
     "observed_start_and_v3pa", "reference_lookup", "apply_reference", "ramp_read_noise",
     "nircam_footprint", "build_nircam_surveys", "five_sigma_depth", "compare_exposure_tables", "stack_epochs",
 ]
@@ -94,7 +92,14 @@ __all__ = [
 # ======================================================================================
 
 
-def nircam_detector_polygons(ra, dec, v3pa, *, reference_aperture="NRCALL_FULL", detectors=None):
+@lru_cache(maxsize=1)
+def _nircam_siaf():
+    """The NIRCam SIAF (pysiaf), loaded once per session."""
+    import pysiaf
+    return pysiaf.Siaf("NIRCam")
+
+
+def nircam_detector_polygons(ra, dec, v3pa, *, reference_aperture="NRCALL_FULL", detectors=None, v2v3=None):
     """Sky corners of each NIRCam detector for a pointing, using pysiaf.
     Answers: if the telescope points a given way, where on the sky does the
     ten NIRCam detectors fall? This is the geometric core of the APT builder.
@@ -109,6 +114,10 @@ def nircam_detector_polygons(ra, dec, v3pa, *, reference_aperture="NRCALL_FULL",
         Position angle of the telescope V3 axis at the reference point (deg).
     detectors : list of str, optional
         Detector names (e.g. ["NRCA1", ..., "NRCB5"]). Default: all ten.
+    v2v3 : (float, float), optional
+        Telescope-frame position (V2, V3; arcsec) at which (ra, dec) is placed, as given for
+        each exposure in an APT pointing file. Default: the reference point of
+        ``reference_aperture``. ``v3pa`` is then the V3 position angle at that position.
 
     Returns
     -------
@@ -116,16 +125,18 @@ def nircam_detector_polygons(ra, dec, v3pa, *, reference_aperture="NRCALL_FULL",
         detector -> (ra_corners, dec_corners)
             Each dictionary entry represents the detector as a polygon on the sky
     """
-    import pysiaf
     from pysiaf.utils import rotations
 
-    # Create a Siaf object for NIRCam (i.e., load instrument's aperture definitions)
-    siaf = pysiaf.Siaf("NIRCam")
+    # Load NIRCam's aperture definitions (cached: loading the SIAF takes ~0.1 s per call)
+    siaf = _nircam_siaf()
     # Look up the requested reference aperture in the NIRCam SIAF
     ref = siaf[reference_aperture]
     # Construct the pointing attitude matrix. It tells pysiaf how to
     # map telescope-local coordinates into sky coordinates
-    att = rotations.attitude(ref.V2Ref, ref.V3Ref, ra, dec, v3pa)
+    # By default (ra, dec) is placed at the reference point of the aperture; with v2v3, at that
+    # telescope-frame position instead (an offset pointing, e.g. a mosaic tile from a pointing file)
+    v2, v3 = (ref.V2Ref, ref.V3Ref) if v2v3 is None else v2v3
+    att = rotations.attitude(v2, v3, ra, dec, v3pa)
     # Produce list of all 10 NIRCam detectors if detectors is not specified
     if detectors is None:
         detectors = sum(NIRCAM_SW_DETECTORS.values(), []) + sum(NIRCAM_LW_DETECTORS.values(), [])
@@ -144,6 +155,7 @@ def nircam_detector_polygons(ra, dec, v3pa, *, reference_aperture="NRCALL_FULL",
 
 # Cache one result per detector: the SIAF is otherwise reloaded for every exposure row
 # The cache lives in memory only, so it is emptied when the Python session ends
+# After updating pysiaf mid-session, you must restart the kernel or call siaf_pixel_area_sr.cache_clear()
 @lru_cache(maxsize=None)
 def siaf_pixel_area_sr(detector):
     """Nominal pixel solid angle [sr] of a NIRCam detector from the SIAF plate scales.
@@ -196,7 +208,9 @@ def _ms_to_mjd(ms):
     ``ms`` may be a string, as read from the XML. The time zone is set explicitly to UTC,
     so the result does not depend on the local time zone of the computer.
     """
-    return Time(datetime.fromtimestamp(int(ms) / 1000.0, timezone.utc)).mjd
+    # MJD 40587 is 1970-01-01; Unix time has no leap seconds, so this equals the UTC MJD that
+    # astropy gives for the same instant (Time(datetime(..., tzinfo=utc)).mjd), ~1000x faster.
+    return 40587.0 + int(ms) / 86400000.0
 
 
 def _parse_pcf(pcf):
@@ -353,6 +367,71 @@ def _visit_planner(obs_elem, proposal_id):
     return windows, v3pa_ranges
 
 
+def _subpixel_positions(tmpl):
+    """Number of subpixel dither positions of a NIRCam imaging template: SubpixelPositions if
+    given, otherwise the number in a named pattern (e.g. "3-POINT-SMALL-WITH-NIRISS"), else 1."""
+    n = _child_text(tmpl, "SubpixelPositions")
+    if n:
+        return int(n)
+    m = re.match(r"(\d+)-POINT", _child_text(tmpl, "SubpixelDitherType") or "")
+    return int(m.group(1)) if m else 1
+
+
+def _visit_planner_visits(obs_elem, proposal_id):
+    """Visit Planner data of every visit of an observation (mosaic tiles are separate visits).
+
+    Returns {visit number: {"windows": [...], "v3pa_ranges": [...], "up_to_date": bool}},
+    with windows and ranges as in ``_visit_planner``.
+    """
+    out = {}
+    for e in obs_elem.iter():
+        name = e.attrib.get("Name", "")
+        if _strip(e.tag) != "ToolValue" or not name.startswith(f"Visit Planner:{proposal_id}:"):
+            continue
+        text = e.text or ""
+        m = re.search(r'<StVisitSchedulingWindows[^>]*StSchedulingPCF="([^"]+)"', text)
+        windows = []
+        if m:
+            rows = _parse_pcf(m.group(1))
+            windows = [(t0, t1) for (t0, v, _), (t1, _, _) in zip(rows[:-1], rows[1:]) if v == 1.0]
+        m = re.search(r'Type="off-normal" StSchedulingPCF="([^"]+)"', text)
+        ranges = [(t, rng) for t, v, rng in _parse_pcf(m.group(1)) if rng] if m else []
+        flag = re.search(r'<StVisitSchedulingWindows UpToDate="(\w+)"', text)
+        out[int(name.split(":")[3])] = {"windows": windows, "v3pa_ranges": ranges,
+                                        "up_to_date": not (flag and flag.group(1).lower() == "false")}
+    return out
+
+
+def read_pointing_file(path):
+    """Exposure pointings from an APT pointing file (File > Export > Pointing File).
+
+    Returns one row per line of the report: ``obs``, ``visit``, ``tile``, ``exp`` (filter
+    configuration, from 1), ``dith`` (subpixel position, from 1), ``aperture``, ``target``,
+    ``ra``/``dec`` (target, deg; 0 for generic targets), ``base_x``/``base_y`` and
+    ``dith_x``/``dith_y`` (offsets in the aperture's ideal frame, arcsec), ``v2``/``v3``
+    (position of the target in the telescope frame, arcsec), ``idl_x``/``idl_y`` (position of
+    the target in the ideal frame), ``level`` and ``type`` (e.g. SCIENCE, PARALLEL, T_ACQ).
+    """
+    row_re = re.compile(
+        r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\d+\s+\S+)\s+"
+        + r"([+-]?\d+\.\d+)\s+" * 10 + r"(\S+)\s+(\S+)")
+    rows, obs, visit = [], None, None
+    for line in Path(path).read_text().splitlines():
+        m = re.match(r"^\*\*\s*Visit\s+(\d+):(\d+)", line)
+        if m:
+            obs, visit = int(m.group(1)), int(m.group(2))
+            continue
+        m = row_re.match(line)
+        if m and obs is not None:
+            g = m.groups()
+            rows.append({"obs": obs, "visit": visit, "tile": int(g[1]), "exp": int(g[2]), "dith": int(g[3]),
+                         "aperture": g[4], "target": g[5], "ra": float(g[6]), "dec": float(g[7]),
+                         "base_x": float(g[8]), "base_y": float(g[9]), "dith_x": float(g[10]),
+                         "dith_y": float(g[11]), "v2": float(g[12]), "v3": float(g[13]),
+                         "idl_x": float(g[14]), "idl_y": float(g[15]), "level": g[16], "type": g[17]})
+    return pd.DataFrame(rows)
+
+
 def read_apt(aptx_path):
     """Parse the NIRCam imaging observations of an APT ``.aptx`` (or extracted ``.xml``) file.
 
@@ -489,13 +568,15 @@ def read_apt(aptx_path):
         # one pandas DataFrame row
         rows.append({
             "obs": int(_child_text(obs, "Number")), "label": _child_text(obs, "Label"),
-            "target": target_id, "ra": targets[target_id][0], "dec": targets[target_id][1],
+            "target": target_id, "ra": targets.get(target_id, (np.nan, np.nan))[0],
+            "dec": targets.get(target_id, (np.nan, np.nan))[1],
             "module": _child_text(tmpl, "Module"), "placement": _child_text(tmpl, "TargetPlacement"),
             "primary_dither": _child_text(tmpl, "PrimaryDitherType"),
-            "subpixel_positions": int(_child_text(tmpl, "SubpixelPositions", 1) or 1),
+            "subpixel_positions": _subpixel_positions(tmpl),
             "mosaic": (nrows, ncols), "configs": configs,
             "orient_mode": orient_mode, "orient_deg": orient_deg,
             "windows": windows, "v3pa_ranges": v3pa_ranges,
+            "visits": _visit_planner_visits(obs, proposal_id),
         })
     # Convert the list of observation dictionaries into a pandas DataFrame
     # Each dictionary key becomes a column, and each dictionary becomes a row
@@ -539,8 +620,48 @@ def _same_orient_groups(root):
     return groups
 
 
+def _recenter(ra, dec, ra_new, dec_new):
+    """Move positions (deg) so that their mean lies at (ra_new, dec_new), keeping their
+    tangent-plane offsets from the mean (gnomonic projection about the old and new centres)."""
+    # Convert the input RA and dec from degrees to radians, which numpy's trig functions expect
+    r, d = np.radians(ra), np.radians(dec)
+    # Convert every spherical coordinate into a 3D unit vector and average them to find the
+    # direction of the coordinate's mean
+    vec = np.stack([np.cos(d) * np.cos(r), np.cos(d) * np.sin(r), np.sin(d)], axis=-1).mean(axis=0)
+    # Convert the averaged 3D vector back into the orignal coordinate-system center
+    # r0 is the old mean RA and d0 is the old mean dec
+    r0, d0 = np.arctan2(vec[1], vec[0]), np.arcsin(vec[2] / np.linalg.norm(vec))
+    # Compute the cosine of the angular separation between each point and the old center
+    cosc = np.sin(d0) * np.sin(d) + np.cos(d0) * np.cos(d) * np.cos(r - r0)
+    # Compute the gnomonic east-west tangent-plane coordinate xi for each position relative 
+    # to the old center
+    xi = np.cos(d) * np.sin(r - r0) / cosc
+    # Compute the gnomonic north-south tangent-plane coordinate eta for each position relative
+    # to the old center
+    eta = (np.cos(d0) * np.sin(d) - np.sin(d0) * np.cos(d) * np.cos(r - r0)) / cosc
+    # Convert the requested new center coordinate from degrees to radians
+    r1, d1 = np.radians(ra_new), np.radians(dec_new)
+    # Compute each point's radial distance from the new center in tangent-plane coordinates
+    rho = np.hypot(xi, eta)
+    # Convert each tangent-plane radius into the corresponding angular distance on the sphere
+    c = np.arctan(rho)
+    # Suppress numpy floating-point warnings because the final projection formulas may encounter
+    # divide-by-zero or invalid values at or near the center
+    with np.errstate(invalid="ignore", divide="ignore"):
+        # Compute each output dec by applying the inverse gnomonic projection around the new 
+        # center, using zero radial offsets at exactly rho=0
+        dec_out = np.arcsin(np.cos(c) * np.sin(d1) + np.where(rho > 0, eta * np.sin(c) * np.cos(d1) / rho, 0.0))
+        # Compute each output RA around the new center using the tangent-plane offsets and a 
+        # two-argument arctangent for the correct angular quadrant
+        ra_out = r1 + np.arctan2(xi * np.sin(c), rho * np.cos(d1) * np.cos(c) - eta * np.sin(d1) * np.sin(c))
+    # Convert the results back to degrees, wrap RA into the interval [0, 360), and return the new
+    # RA and dec arrays
+    return np.degrees(ra_out) % 360.0, np.degrees(dec_out)
+
+
 def exposures_from_apt(aptx_path, *, observations, epoch, year_index=0, start_mjd=None, v3pa=None,
-                       dither_overhead_s=91.0, filter_overhead_s=333.0, obs_overhead_s=789.0):
+                       center=None, pointing_file=None, dither_overhead_s=91.0, filter_overhead_s=333.0,
+                       obs_overhead_s=789.0):
     """Exposure table for selected NIRCam imaging observations of an APT file.
 
     Parameters
@@ -558,17 +679,29 @@ def exposures_from_apt(aptx_path, *, observations, epoch, year_index=0, start_mj
         orient constraint (Mode V3PA, or Mode APA converted with the reference aperture's
         V3IdlYAngle), also applied to observations in the same SameOrientLink; otherwise
         the middle of the field-of-regard range on the start date (the nominal roll).
+    center : (float, float), optional
+        (RA, Dec) in deg to which the selected observations are moved, for simulating the
+        same observations of another field. Their targets keep their relative offsets (in
+        the tangent plane) and their mean is placed at ``center``. Pass ``start_mjd`` and
+        ``v3pa`` as well: the APT scheduling windows and roll ranges belong to the original
+        targets.
+    pointing_file : str or Path, optional
+        The program's APT pointing file (File > Export > Pointing File). Required for
+        mosaics and primary dithers: each exposure is then placed at its own pointing (the
+        target at the exposure's V2/V3 position in the file), and each mosaic tile (visit) is
+        observed in turn, separated by ``obs_overhead_s``.
     dither_overhead_s, filter_overhead_s, obs_overhead_s : float
         Idle time before an exposure at a new subpixel position, before the first
-        exposure of a new filter configuration, and between observations. Defaults are
-        the values measured in JETS epoch 1 (program 8060, DEEP8, 7 groups).
+        exposure of a new filter configuration, and between observations (and between the
+        visits of a mosaic). Defaults are the values measured in JETS epoch 1 (program 8060,
+        DEEP8, 7 groups).
 
     Notes
     -----
     Exposures are ordered filter configuration by configuration, with all subpixel
     positions of a configuration before the next. Subpixel offsets (< 0.5") are not
-    applied to the footprints. Primary dithers and mosaics are not supported yet; such
-    observations raise NotImplementedError.
+    applied to the footprints unless ``pointing_file`` is given. Without it, primary dithers
+    and mosaics raise NotImplementedError.
     """
     import pysiaf
 
@@ -580,6 +713,22 @@ def exposures_from_apt(aptx_path, *, observations, epoch, year_index=0, start_mj
     # Raise an error if not
     if len(sel) != len(observations):
         raise ValueError(f"Observations not found or not NIRCam imaging: {set(observations) - set(sel['obs'])}")
+    # Optionally move the selected observations to another field, keeping their relative offsets
+    if center is not None:
+        sel = sel.copy()
+        known = sel["ra"].notna()
+        if known.any():
+            sel.loc[known, "ra"], sel.loc[known, "dec"] = _recenter(
+                sel.loc[known, "ra"].to_numpy(float), sel.loc[known, "dec"].to_numpy(float), *center)
+        sel.loc[~known, ["ra", "dec"]] = center   # generic (ToO) targets: no coordinates in APT
+    if sel["ra"].isna().any():
+        raise ValueError(f"Obs {list(sel.loc[sel['ra'].isna(), 'obs'])} have generic targets without "
+                         "coordinates; pass center.")
+    # Exposure pointings from the APT pointing file (NIRCam science exposures only)
+    pointings = None
+    if pointing_file is not None:
+        pointings = read_pointing_file(pointing_file)
+        pointings = pointings[(pointings["type"] == "SCIENCE") & pointings["aperture"].str.startswith("NRC")]
 
     # Load the NIRCam SIAF aperture definitions
     siaf = pysiaf.Siaf("NIRCam")
@@ -636,17 +785,29 @@ def exposures_from_apt(aptx_path, *, observations, epoch, year_index=0, start_mj
             t += obs_overhead_s / 86400.0
         # Check for unsupported primary dithering or mosaicking
         # primary_dither must be absent or "NONE"; the mosaic dimensions must be exactly (1,1)
-        if ob["primary_dither"] not in (None, "", "NONE") or tuple(ob["mosaic"]) != (1, 1):
+        # Exposure pointings of this observation, by visit: {(config index, dither index): (V2, V3)}
+        # (from the pointing file), or a single visit at the aperture reference point (None)
+        if pointings is not None:
+            obs_pt = pointings[pointings["obs"] == ob["obs"]]
+            if obs_pt.empty:
+                raise ValueError(f"Obs {ob['obs']}: no NIRCam science exposures in the pointing file.")
+            visit_plan = [(int(v), {(int(r.exp) - 1, int(r.dith) - 1): (r.v2, r.v3) for r in g.itertuples()})
+                          for v, g in obs_pt.groupby("visit", sort=True)]
+        elif ob["primary_dither"] not in (None, "", "NONE") or tuple(ob["mosaic"]) != (1, 1):
             # Raise an explicit unsupported-feature error
             raise NotImplementedError(
-                f"Obs {ob['obs']}: primary dithers / mosaics need per-exposure offsets "
-                "(APT pointing-file export); not supported yet."
+                f"Obs {ob['obs']}: primary dithers / mosaics need per-exposure offsets; "
+                "export the APT pointing file and pass pointing_file."
             )
+        else:
+            visit_plan = [(1, None)]
+        # Visit Planner data of the first visit (for a mosaic, every tile is a visit)
+        first_visit = ob["visits"].get(visit_plan[0][0]) if isinstance(ob.get("visits"), dict) else None
         # Check whether no start time has been established
         # This happens only when start_mjd was omitted
         if t is None:
-            # Get the list of observing windows
-            windows = ob["windows"]
+            # Get the list of observing windows (of the first visit, if known)
+            windows = first_visit["windows"] if first_visit else ob["windows"]
             # Check whether APT supplised no scheduling windows for this observation
             if not windows:
                 # Raise an error instructing the caller to supply start_mjd manually
@@ -685,7 +846,8 @@ def exposures_from_apt(aptx_path, *, observations, epoch, year_index=0, start_mj
         else:
             # Keeps field-of-regard ranges whose timestamps are no later than the
             # observation start time. This approximates the roll angle valid on this date
-            ranges = [(tt, r) for tt, r in ob["v3pa_ranges"] if tt <= t]
+            ranges = [(tt, r) for tt, r in (first_visit["v3pa_ranges"] if first_visit else ob["v3pa_ranges"])
+                      if tt <= t]
             # Check whether no applicable field-of-regard range is available
             if not ranges:
                 # Request an explicit V3PA because the automatic methods failed
@@ -704,67 +866,80 @@ def exposures_from_apt(aptx_path, *, observations, epoch, year_index=0, start_mj
         # It uses the target's RA and Dec. pa_v3 defines the telescope roll
         # refname identifies the reference SIAF aperture
         # polys is a dictionary with detector name keys and ra/dec corners as values
-        polys = nircam_detector_polygons(ob["ra"], ob["dec"], pa_v3, reference_aperture=refname,
-                                         detectors=sw_dets + lw_dets)
         # Calculate each detector footprint's center RA, center Dec, rotation,
-        # and side length. The result is stored in geom[d]
-        # ex: geom["NRCA1"] = (53.200612, -27.804563, 44.432377, 0.017778)   
-        # These values are (centre RA, centre Dec, rotation, side)
-        geom = {d: polygon_center_rotation(*polys[d]) for d in polys}
+        # and side length for a pointing (v2v3=None: target at the reference point).
+        # ex: geometry(None)["NRCA1"] = (53.200612, -27.804563, 44.432377, 0.017778)
+        # These values are (centre RA, centre Dec, rotation, side); cached per pointing
+        geom_cache = {}
 
-        # Iterate over the observation's filter configurations
-        # i_cfg is used to determine whether filter overhead is needed
-        for i_cfg, cfg in enumerate(ob["configs"]):
-            # Check whether this is not the first filter configuration
-            if i_cfg > 0:
-                # Add filter-change overhead to the running time (in days)
-                t += filter_overhead_s / 86400.0
-            # Look up the readout pattern's parameters
-            # nframes: frames per group
-            # groupgap: skipped frames between samples
-            nframes, groupgap = NIRCAM_READOUT_PATTERNS[cfg["readpatt"]]
-            # Calculate the elapsed time represented by one group in seconds
-            # This is the duration from one group sample through the next sample's
-            # starting point
-            # Group time [s]: one group spans nframes averaged frames plus groupgap skipped frames
-            # (header keyword TGROUP). Stored in each row; the noise model uses it to compute the
-            # integration time, exptime = nints * (ngroups - 1) * tgroup.
-            tgroup = (nframes + groupgap) * NIRCAM_TFRAME_FULL
-            # t_exp is clock time of one exposure [s]: every frame read, including skipped ones, but
-            # with no gap after the last group. Used only to advance the timeline, not for the noise.
-            # ngroups * nframes countes all frames actively read
-            # (ngroups-1) * groupgap counts skipped frames between groups
-            # Multiplying by frame duration gives total seconds
-            # nints repeats the duration for the number of integrations
-            t_exp = cfg["nints"] * (cfg["ngroups"] * nframes + (cfg["ngroups"] - 1) * groupgap) * NIRCAM_TFRAME_FULL
-            # Iterate through every subpixel position
-            # The first position starts immediately; later positions receive dither overhead
-            for i_pos in range(ob["subpixel_positions"]):
-                # Check whether this is a later subpixel position
-                if i_pos > 0:
-                    # Add subpixel-dither overhead to the running MJD time
-                    t += dither_overhead_s / 86400.0
-                # Calculate the exposure midpoint
-                tmid = t + 0.5 * t_exp / 86400.0
-                # Iterate over every selected short- and long-wavelength detector
-                for det in sw_dets + lw_dets:
-                    # Choose the filter appropriate for this detector
-                    filt = cfg["short"] if det in sw_dets else cfg["long"]
-                    # Unpack the detector geometry
-                    ra_c, dec_c, rot, side = geom[det]
-                    # Construct one output-row dictionary for this exposure/detector pair
-                    rows.append({
-                        "time": tmid, "ra": ra_c, "dec": dec_c, "rotation": rot, "footprint_side_deg": side,
-                        "filter": filt, "channel": nircam_channel(det), "detector": det,
-                        "readpatt": cfg["readpatt"], "ngroups": cfg["ngroups"], "nframes": nframes,
-                        "nints": cfg["nints"], "tgroup": tgroup, "photmjsr": np.nan,
-                        "pixar_sr": siaf_pixel_area_sr(det), "sky_mjysr": np.nan, "epoch": epoch,
-                        "apt_obs": ob["obs"], "v3pa": pa_v3,
-                    })
-                # Advance the running time by one complete exposure duration
-                # This makes the next subpixel position or filter configuration begin after
-                # the current exposure
-                t += t_exp / 86400.0
+        def geometry(v2v3):
+            if v2v3 not in geom_cache:
+                polys = nircam_detector_polygons(ob["ra"], ob["dec"], pa_v3, reference_aperture=refname,
+                                                 detectors=sw_dets + lw_dets, v2v3=v2v3)
+                geom_cache[v2v3] = {d: polygon_center_rotation(*polys[d]) for d in polys}
+            return geom_cache[v2v3]
+
+        # Iterate over the visits (mosaic tiles); later visits start after a slew (obs_overhead_s)
+        for i_vis, (visit_no, offsets) in enumerate(visit_plan):
+            if i_vis > 0:
+                t += obs_overhead_s / 86400.0
+            # Iterate over the observation's filter configurations
+            # i_cfg is used to determine whether filter overhead is needed
+            for i_cfg, cfg in enumerate(ob["configs"]):
+                # Check whether this is not the first filter configuration
+                if i_cfg > 0:
+                    # Add filter-change overhead to the running time (in days)
+                    t += filter_overhead_s / 86400.0
+                # Look up the readout pattern's parameters
+                # nframes: frames per group
+                # groupgap: skipped frames between samples
+                nframes, groupgap = NIRCAM_READOUT_PATTERNS[cfg["readpatt"]]
+                # Calculate the elapsed time represented by one group in seconds
+                # This is the duration from one group sample through the next sample's
+                # starting point
+                # Group time [s]: one group spans nframes averaged frames plus groupgap skipped frames
+                # (header keyword TGROUP). Stored in each row; the noise model uses it to compute the
+                # integration time, exptime = nints * (ngroups - 1) * tgroup.
+                tgroup = (nframes + groupgap) * NIRCAM_TFRAME_FULL
+                # t_exp is clock time of one exposure [s]: every frame read, including skipped ones, but
+                # with no gap after the last group. Used only to advance the timeline, not for the noise.
+                # ngroups * nframes countes all frames actively read
+                # (ngroups-1) * groupgap counts skipped frames between groups
+                # Multiplying by frame duration gives total seconds
+                # nints repeats the duration for the number of integrations
+                t_exp = cfg["nints"] * (cfg["ngroups"] * nframes + (cfg["ngroups"] - 1) * groupgap) * NIRCAM_TFRAME_FULL
+                # Iterate through every subpixel position
+                # The first position starts immediately; later positions receive dither overhead
+                n_pos = ob["subpixel_positions"] if offsets is None else \
+                    sum(1 for (c, _) in offsets if c == i_cfg)
+                for i_pos in range(n_pos):
+                    # Check whether this is a later subpixel position
+                    if i_pos > 0:
+                        # Add subpixel-dither overhead to the running MJD time
+                        t += dither_overhead_s / 86400.0
+                    # Calculate the exposure midpoint
+                    tmid = t + 0.5 * t_exp / 86400.0
+                    # Detector geometry at this exposure's pointing
+                    geom = geometry(None if offsets is None else offsets[(i_cfg, i_pos)])
+                    # Iterate over every selected short- and long-wavelength detector
+                    for det in sw_dets + lw_dets:
+                        # Choose the filter appropriate for this detector
+                        filt = cfg["short"] if det in sw_dets else cfg["long"]
+                        # Unpack the detector geometry
+                        ra_c, dec_c, rot, side = geom[det]
+                        # Construct one output-row dictionary for this exposure/detector pair
+                        rows.append({
+                            "time": tmid, "ra": ra_c, "dec": dec_c, "rotation": rot, "footprint_side_deg": side,
+                            "filter": filt, "channel": nircam_channel(det), "detector": det,
+                            "readpatt": cfg["readpatt"], "ngroups": cfg["ngroups"], "nframes": nframes,
+                            "nints": cfg["nints"], "tgroup": tgroup, "photmjsr": np.nan,
+                            "pixar_sr": siaf_pixel_area_sr(det), "sky_mjysr": np.nan, "epoch": epoch,
+                            "apt_obs": ob["obs"], "visit": visit_no, "dither": i_pos + 1, "v3pa": pa_v3,
+                        })
+                    # Advance the running time by one complete exposure duration
+                    # This makes the next subpixel position or filter configuration begin after
+                    # the current exposure
+                    t += t_exp / 86400.0
     # Convert the accumulated exposure dictionaries into a pandas DataFrame and return it
     return pd.DataFrame(rows)
 
