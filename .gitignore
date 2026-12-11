@@ -16,3 +16,9 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 .DS_Store
+
+# APT automatic backups
+*.aptbackup
+
+# Non-public APT programs (do not upload)
+data/apt/cycle6_HLTDS_*

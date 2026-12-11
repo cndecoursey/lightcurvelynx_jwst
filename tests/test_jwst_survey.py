@@ -158,4 +158,34 @@ assert fallback and "F150W" not in fallback[0] and "F200W" in fallback[0]
 assert np.isclose(js.noise_equivalent_area(np.full((10, 10), 0.01)), 100.0)  # flat PSF: NEA = pixel count
 print(f"\nPSF footprint: F150W {fp['F150W']:.1f} px (STPSF value), F200W {fp['F200W']:.1f} px (Gaussian fallback)")
 
+# 8. Pointing files (mosaics). A synthetic pointing file for obs 1 with two visits: visit 1
+#    puts the target at the aperture reference point (same footprints as without a pointing
+#    file), visit 2 at an offset of 100 arcsec along ideal X (footprints shifted by 100 arcsec).
+import tempfile  # noqa: E402
+
+ob1 = js.read_apt(APTX).set_index("obs").loc[1]
+ref = pysiaf.Siaf("NIRCam")["NRCALL_FULL"]
+lines = ["# synthetic test pointing file", "* test (Obs 1)"]
+for visit, idl_x in ((1, 0.0), (2, 100.0)):
+    v2, v3 = ref.idl_to_tel(idl_x, 0.0)
+    lines.append(f"** Visit 1:{visit}")
+    lines.append("Tar Tile Exp Dith Aperture Name Target RA Dec BaseX BaseY DithX DithY V2 V3 IdlX IdlY Level Type")
+    for exp in range(1, len(ob1["configs"]) + 1):
+        for dith in range(1, ob1["subpixel_positions"] + 1):
+            lines.append(f"  1 {visit:4d} {exp:3d} {dith:4d} NRCALL_FULL  1 TEST  {ob1['ra']:+.5f} {ob1['dec']:+.5f} "
+                         f"{idl_x:+.3f} +0.000 +0.000 +0.000 {v2:+.3f} {v3:+.3f} {idl_x:+.3f} +0.000 TILE SCIENCE 0 0")
+with tempfile.NamedTemporaryFile("w", suffix=".pointing", delete=False) as f:
+    f.write("\n".join(lines) + "\n")
+pt = js.read_pointing_file(f.name)
+assert len(pt) == 2 * len(ob1["configs"]) * ob1["subpixel_positions"] and set(pt["visit"]) == {1, 2}
+plain = js.exposures_from_apt(APTX, observations=[1], epoch="e1", start_mjd=61000.0, v3pa=300.0)
+tiled = js.exposures_from_apt(APTX, observations=[1], epoch="e1", start_mjd=61000.0, v3pa=300.0, pointing_file=f.name)
+v1, v2_ = tiled[tiled["visit"] == 1].reset_index(drop=True), tiled[tiled["visit"] == 2].reset_index(drop=True)
+assert len(v1) == len(plain) and np.allclose(v1[["ra", "dec", "rotation"]], plain[["ra", "dec", "rotation"]], atol=1e-9)
+assert np.allclose(v1["time"], plain["time"]) and (v2_["time"].min() > v1["time"].max())
+shift = SkyCoord(v1["ra"].to_numpy() * u.deg, v1["dec"].to_numpy() * u.deg).separation(
+    SkyCoord(v2_["ra"].to_numpy() * u.deg, v2_["dec"].to_numpy() * u.deg)).arcsec
+assert np.allclose(shift, 100.0, atol=0.5), shift.min()
+print(f"8. pointing file: reference pointing reproduced exactly; 100-arcsec tile offset gives {shift.mean():.2f} arcsec: OK")
+
 print("\nALL CHECKS PASSED")

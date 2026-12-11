@@ -129,8 +129,13 @@ Priority: **high** = can give a silently wrong result; **medium** = needed for w
 
 ## Calibration inputs for planned observations
 
-- [ ] Sky level from the JWST Backgrounds Tool for the field and planned date, instead of the
-      executed-data lookup (the zodiacal background is seasonal).
+- [ ] Sky level for the field and planned date (the zodiacal background is seasonal). Scale the
+      executed-data sky per filter by the ratio of JWST Backgrounds Tool (`jwst_backgrounds`)
+      predictions, JBT(target, planned date) / JBT(reference field, reference date), each
+      integrated over the filter throughput. This keeps the detector-to-detector structure and
+      calibration of the measured sky. Needed for the joint EDFS simulation, which uses the
+      GOODS-S sky of program 8060. `jwst_backgrounds` downloads its data from STScI and must run
+      locally.
 - [ ] Optional visit-start offset before the first exposure (APT's `smartAccountingSlew`,
       about 35 min for JETS observation 1).
 
@@ -159,6 +164,34 @@ Priority: **high** = can give a silently wrong result; **medium** = needed for w
       observed.
 - [ ] Note in the section-6 test and the README that the 8060 APT file contains the executed
       visit times (three-second windows), so the timing agreement is not a forecast.
+
+## Roman (`roman_survey.py`)
+
+- [ ] Verify the pointing conventions of the Simulator Input export with a program whose
+      orientation is set in APT: RA/DEC assumed at `WFI_CEN`, PA assumed to be the V3 position
+      angle there (the alternative, the WFI focal-plane PA, differs by 60 deg). The HLTDS demo
+      has PA = 0 (unset) for every exposure.
+- [ ] Roll model: Roman's nominal V3 PA follows the Sun (about 1 deg/day), so a realistic roll
+      changes from pass to pass. `pa_v3` accepts a callable; candidates are
+      `rosalia.telescopes.Roman.get_bestPA` or a direct calculation from the Sun direction.
+- [ ] Slews and settling between passes are not modeled (`gap_s=0`); within a pass, exposures
+      follow each other by their APT `DURATION`.
+- [ ] PSF noise-equivalent areas: the public table has detectors WFI01 and WFI18 only; WFI01
+      values are used for every detector.
+- [ ] Zodiacal level: fixed survey value (`zodi_level`, 1.5 x minimum by default); it depends on
+      the field and the date.
+- [ ] Report the three LightCurveLynx problems worked around in `roman_survey.py` (MultiAccum
+      table missing from the pip package and `ma_table_path` raising `UnboundLocalError`;
+      `RomanPoissonFluxNoiseModel` required columns; outdated Roman passband URL), and remove
+      the workarounds once fixed.
+- [ ] Compare the modeled depths with published HLTDS depths (Rose et al. 2025; ROTAC 2025).
+- [ ] Joint EDFS simulation: the JWST rolls are the middle of the Visit Planner's allowed
+      range on the simulated dates. Check them against `jwst_gtvt` (which needs network access to JPL
+      Horizons and must run locally) and against the rolls that will be scheduled.
+- [ ] `repeat_visits` keeps the template visits' roll; with a roll model, the footprints of each
+      repeated visit should be recomputed.
+- [ ] Add `roman_survey.py` and `tests/test_roman_survey.py` to the CI workflow (pyflakes and a
+      test step).
 
 ## Documentation and housekeeping
 
